@@ -4,6 +4,7 @@ constexpr int RADAR_RX_PIN = 4;
 constexpr int RADAR_TX_PIN = 5;
 constexpr uint32_t RADAR_BAUD = 256000;
 constexpr size_t FRAME_SIZE = 30;
+constexpr uint32_t PRINT_INTERVAL_MS = 100;
 
 uint8_t frame[FRAME_SIZE];
 size_t frameIndex = 0;
@@ -21,7 +22,7 @@ uint16_t decodeUnsignedValue(const uint8_t low, const uint8_t high) {
 }
 
 void printTargets() {
-    if (millis() - lastPrintTime < 500) {
+    if (millis() - lastPrintTime < PRINT_INTERVAL_MS) {
         return;
     }
 

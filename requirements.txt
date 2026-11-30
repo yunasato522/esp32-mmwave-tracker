@@ -1,1 +1,2 @@
 websockets>=17.2,<18
+pyserial>=3.5,<4

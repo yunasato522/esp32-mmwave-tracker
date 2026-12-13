@@ -8,3 +8,4 @@ __pycache__/
 .idea/
 Thumbs.db
 .DS_Store
+firmware/include/wifi_config.h

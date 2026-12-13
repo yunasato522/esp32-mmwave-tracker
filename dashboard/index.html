@@ -8,6 +8,7 @@
   <style>
     body {
       margin: 0;
+      padding: 0 12px 24px;
       color: #e8f5ff;
       background: #07111f;
       font-family: Arial, sans-serif;
@@ -30,6 +31,57 @@
       border-radius: 12px;
       background: #081827;
     }
+
+    .controls {
+      width: min(900px, 95vw);
+      margin: 14px auto 0;
+      padding: 12px 14px;
+      box-sizing: border-box;
+      border: 1px solid #1f5269;
+      border-radius: 10px;
+      background: #0b1e30;
+      text-align: left;
+      font-size: 14px;
+    }
+
+    .control-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .control-row:last-child {
+      margin-bottom: 0;
+    }
+
+    button, select, input {
+      padding: 6px 10px;
+      border: 1px solid #2b6782;
+      border-radius: 6px;
+      background: #102a42;
+      color: #e8f5ff;
+      font-size: 13px;
+    }
+
+    button {
+      cursor: pointer;
+      background: #144061;
+    }
+
+    button:hover {
+      background: #1b5682;
+    }
+
+    input[type="number"] {
+      width: 78px;
+    }
+
+    .cmd-feedback {
+      color: #8fd3ff;
+      margin-left: auto;
+    }
   </style>
 </head>
 
@@ -38,9 +90,34 @@
   <div class="status">
     连接状态：<span id="connectionStatus">连接中...</span>
     ｜目标数量：<span id="targetCount">0</span>
+    ｜雷达固件：<span id="radarVersion">-</span>
   </div>
 
   <canvas id="radar" width="900" height="600"></canvas>
+
+  <section class="controls">
+    <div class="control-row">
+      <strong>雷达指令控制（GPIO5 TX）：</strong>
+      <button type="button" id="btnVersion">读取版本</button>
+      <button type="button" id="btnSingle">单目标模式</button>
+      <button type="button" id="btnMulti">多目标模式</button>
+      <span class="cmd-feedback" id="cmdFeedback">就绪</span>
+    </div>
+    <div class="control-row">
+      <label for="zoneType">区域过滤：</label>
+      <select id="zoneType">
+        <option value="0">关闭过滤</option>
+        <option value="1">仅监测区内</option>
+        <option value="2">屏蔽区内</option>
+      </select>
+      <label>X1 <input type="number" id="zoneX1" value="-1000" step="100"></label>
+      <label>Y1 <input type="number" id="zoneY1" value="500" step="100"></label>
+      <label>X2 <input type="number" id="zoneX2" value="1000" step="100"></label>
+      <label>Y2 <input type="number" id="zoneY2" value="2500" step="100"></label>
+      <span>mm</span>
+      <button type="button" id="btnZone">应用区域</button>
+    </div>
+  </section>
 
   <script>
     const canvas = document.getElementById("radar");
@@ -51,84 +128,177 @@
     const scale = 80;
     let targets = [];
     const targetHistory = new Map();
-const maxTrailPoints = 40;
+    const maxTrailPoints = 40;
+    let activeZone = { type: 0, x1: -1000, y1: 500, x2: 1000, y2: 2500 };
 
-const targetColors = [
-  "#42e8ff",
-  "#ffcc4d",
-  "#ff5f87"
-];
+    const targetColors = [
+      "#42e8ff",
+      "#ffcc4d",
+      "#ff5f87"
+    ];
 
-const connectionStatus =
-  document.getElementById("connectionStatus");
+    const connectionStatus = document.getElementById("connectionStatus");
+    const radarVersionEl = document.getElementById("radarVersion");
+    const cmdFeedbackEl = document.getElementById("cmdFeedback");
 
-  let socket;
-let reconnectTimer;
+    let socket;
+    let reconnectTimer;
 
-function connectWebSocket() {
-  connectionStatus.textContent = "连接中...";
-  connectionStatus.style.color = "#73e2ff";
+    function connectWebSocket() {
+      connectionStatus.textContent = "连接中...";
+      connectionStatus.style.color = "#73e2ff";
 
-  socket = new WebSocket("ws://localhost:8765");
+      const wsHost = window.location.hostname || "localhost";
+      socket = new WebSocket(`ws://${wsHost}:8765`);
 
-  socket.addEventListener("open", () => {
-    clearTimeout(reconnectTimer);
+      socket.addEventListener("open", () => {
+        clearTimeout(reconnectTimer);
 
-    connectionStatus.textContent = "已连接";
-    connectionStatus.style.color = "#5dff9a";
-  });
-
-  socket.addEventListener("message", (event) => {
-    const radarData = JSON.parse(event.data);
-    targets = radarData.targets;
-
-    const activeTargetIds = new Set();
-
-    targets.forEach((target) => {
-      activeTargetIds.add(target.id);
-
-      if (!targetHistory.has(target.id)) {
-        targetHistory.set(target.id, []);
-      }
-
-      const history = targetHistory.get(target.id);
-
-      history.push({
-        x_mm: target.x_mm,
-        y_mm: target.y_mm
+        connectionStatus.textContent = "已连接";
+        connectionStatus.style.color = "#5dff9a";
       });
 
-      if (history.length > maxTrailPoints) {
-        history.shift();
-      }
-    });
+      socket.addEventListener("message", (event) => {
+        const radarData = JSON.parse(event.data);
+        targets = radarData.targets || [];
 
-    for (const targetId of targetHistory.keys()) {
-      if (!activeTargetIds.has(targetId)) {
-        targetHistory.delete(targetId);
+        if (radarData.sensor_offline) {
+          connectionStatus.textContent = "已连接（雷达离线）";
+          connectionStatus.style.color = "#ffcc4d";
+        } else {
+          connectionStatus.textContent = "已连接";
+          connectionStatus.style.color = "#5dff9a";
+        }
+
+        const activeTargetIds = new Set();
+
+        targets.forEach((target) => {
+          activeTargetIds.add(target.id);
+
+          if (!targetHistory.has(target.id)) {
+            targetHistory.set(target.id, []);
+          }
+
+          const history = targetHistory.get(target.id);
+
+          history.push({
+            x_mm: target.x_mm,
+            y_mm: target.y_mm
+          });
+
+          if (history.length > maxTrailPoints) {
+            history.shift();
+          }
+        });
+
+        for (const targetId of targetHistory.keys()) {
+          if (!activeTargetIds.has(targetId)) {
+            targetHistory.delete(targetId);
+          }
+        }
+
+        document.getElementById("targetCount").textContent = targets.length;
+      });
+
+      socket.addEventListener("close", () => {
+        connectionStatus.textContent = "已断开，2 秒后重连";
+        connectionStatus.style.color = "#ffcc4d";
+
+        reconnectTimer = setTimeout(connectWebSocket, 2000);
+      });
+
+      socket.addEventListener("error", () => {
+        connectionStatus.textContent = "连接失败";
+        connectionStatus.style.color = "#ff5f87";
+
+        socket.close();
+      });
+    }
+
+    async function callRadarApi(url, method = "POST") {
+      if (window.location.protocol === "file:") {
+        cmdFeedbackEl.textContent = "仅在 ESP32 Wi-Fi 独立模式下支持下发雷达指令";
+        return null;
+      }
+
+      cmdFeedbackEl.textContent = "下发中...";
+      try {
+        const resp = await fetch(url, { method });
+        const data = await resp.json();
+        if (data.ok) {
+          cmdFeedbackEl.textContent = `成功：${data.message || "ok"}`;
+        } else {
+          cmdFeedbackEl.textContent = `失败：${data.message || resp.status}`;
+        }
+        return data;
+      } catch (err) {
+        cmdFeedbackEl.textContent = "请求异常，请检查与 ESP32 的网络连接";
+        return null;
       }
     }
 
-    document.getElementById("targetCount").textContent =
-      targets.length;
-  });
+    document.getElementById("btnVersion").addEventListener("click", async () => {
+      const data = await callRadarApi("/api/radar/version", "GET");
+      if (data && data.ok && data.version) {
+        radarVersionEl.textContent = data.version;
+      }
+    });
 
-  socket.addEventListener("close", () => {
-    connectionStatus.textContent = "已断开，2 秒后重连";
-    connectionStatus.style.color = "#ffcc4d";
+    document.getElementById("btnSingle").addEventListener("click", async () => {
+      await callRadarApi("/api/radar/mode?mode=single", "POST");
+    });
 
-    reconnectTimer = setTimeout(connectWebSocket, 2000);
-  });
+    document.getElementById("btnMulti").addEventListener("click", async () => {
+      await callRadarApi("/api/radar/mode?mode=multi", "POST");
+    });
 
-  socket.addEventListener("error", () => {
-    connectionStatus.textContent = "连接失败";
-    connectionStatus.style.color = "#ff5f87";
+    document.getElementById("btnZone").addEventListener("click", async () => {
+      const type = Number(document.getElementById("zoneType").value);
+      const x1 = Number(document.getElementById("zoneX1").value);
+      const y1 = Number(document.getElementById("zoneY1").value);
+      const x2 = Number(document.getElementById("zoneX2").value);
+      const y2 = Number(document.getElementById("zoneY2").value);
 
-    socket.close();
-  });
-}
+      const query = new URLSearchParams({ type, x1, y1, x2, y2 });
+      const data = await callRadarApi(`/api/radar/zone?${query}`, "POST");
+      if (data && data.ok) {
+        activeZone = { type, x1, y1, x2, y2 };
+      }
+    });
 
-connectWebSocket();
+    async function syncDeviceStatus() {
+      if (window.location.protocol === "file:") {
+        return;
+      }
+      try {
+        const resp = await fetch("/api/status");
+        const data = await resp.json();
+        if (data.radar_version && data.radar_version !== "unknown") {
+          radarVersionEl.textContent = data.radar_version;
+        }
+        if (typeof data.zone_type === "number") {
+          document.getElementById("zoneType").value = String(data.zone_type);
+          if (data.zone_type !== 0) {
+            document.getElementById("zoneX1").value = data.zone_x1;
+            document.getElementById("zoneY1").value = data.zone_y1;
+            document.getElementById("zoneX2").value = data.zone_x2;
+            document.getElementById("zoneY2").value = data.zone_y2;
+            activeZone = {
+              type: data.zone_type,
+              x1: data.zone_x1,
+              y1: data.zone_y1,
+              x2: data.zone_x2,
+              y2: data.zone_y2
+            };
+          }
+        }
+      } catch (_) {
+        // Ignore when status endpoint is unavailable.
+      }
+    }
+
+    connectWebSocket();
+    syncDeviceStatus();
 
     function drawGrid() {
       ctx.strokeStyle = "#17445a";
@@ -168,31 +338,52 @@ connectWebSocket();
       ctx.fillText("雷达", originX + 12, originY - 8);
     }
 
-    function drawTrail(history, color) {
-  if (history.length < 2) {
-    return;
-  }
+    function drawZoneOverlay() {
+      if (activeZone.type === 0) {
+        return;
+      }
+      const left = originX + Math.min(activeZone.x1, activeZone.x2) / 1000 * scale;
+      const right = originX + Math.max(activeZone.x1, activeZone.x2) / 1000 * scale;
+      const top = originY - Math.max(activeZone.y1, activeZone.y2) / 1000 * scale;
+      const bottom = originY - Math.min(activeZone.y1, activeZone.y2) / 1000 * scale;
 
-  ctx.beginPath();
-
-  history.forEach((point, index) => {
-    const screenX = originX + point.x_mm / 1000 * scale;
-    const screenY = originY - point.y_mm / 1000 * scale;
-
-    if (index === 0) {
-      ctx.moveTo(screenX, screenY);
-    } else {
-      ctx.lineTo(screenX, screenY);
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = activeZone.type === 1 ? "#5dff9a" : "#ff5f87";
+      ctx.fillStyle = activeZone.type === 1
+        ? "rgba(93, 255, 154, 0.08)"
+        : "rgba(255, 95, 135, 0.10)";
+      ctx.fillRect(left, top, right - left, bottom - top);
+      ctx.strokeRect(left, top, right - left, bottom - top);
+      ctx.restore();
     }
-  });
 
-  ctx.save();
-  ctx.strokeStyle = color;
-  ctx.globalAlpha = 0.4;
-  ctx.lineWidth = 3;
-  ctx.stroke();
-  ctx.restore();
-}
+    function drawTrail(history, color) {
+      if (history.length < 2) {
+        return;
+      }
+
+      ctx.beginPath();
+
+      history.forEach((point, index) => {
+        const screenX = originX + point.x_mm / 1000 * scale;
+        const screenY = originY - point.y_mm / 1000 * scale;
+
+        if (index === 0) {
+          ctx.moveTo(screenX, screenY);
+        } else {
+          ctx.lineTo(screenX, screenY);
+        }
+      });
+
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.4;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.restore();
+    }
 
     function drawTarget(target, color) {
       const screenX = originX + target.x_mm / 1000 * scale;
@@ -211,19 +402,18 @@ connectWebSocket();
       );
     }
 
-    
-
     function animate() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       drawGrid();
+      drawZoneOverlay();
 
       targets.forEach((target, index) => {
-  const color = targetColors[index % targetColors.length];
-  const history = targetHistory.get(target.id) || [];
+        const color = targetColors[index % targetColors.length];
+        const history = targetHistory.get(target.id) || [];
 
-  drawTrail(history, color);
-  drawTarget(target, color);
-});
+        drawTrail(history, color);
+        drawTarget(target, color);
+      });
       requestAnimationFrame(animate);
     }
 

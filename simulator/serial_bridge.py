@@ -20,9 +20,11 @@ TARGET_PATTERN = re.compile(
     r"resolution=(?P<resolution>\d+)\s+mm"
 )
 
-TARGET_HOLD_SECONDS = 1.0
-# Higher values react faster; 0.65 keeps light smoothing without obvious lag.
-SMOOTHING_ALPHA = 0.65
+# Smoothing, target hold, and slot continuity now run on the ESP32 firmware.
+# Keep host-side defaults as pass-through to avoid double-smoothing/double-hold;
+# override via --smoothing-alpha / --hold-seconds only for legacy firmware.
+DEFAULT_HOLD_SECONDS = 0.0
+DEFAULT_SMOOTHING_ALPHA = 1.0
 SMOOTHED_FIELDS = ("x_mm", "y_mm", "speed_cm_s")
 
 
@@ -84,9 +86,15 @@ def parse_target_line(line):
 
 
 class SerialRadarBridge:
-    def __init__(self):
+    def __init__(
+        self,
+        smoothing_alpha=DEFAULT_SMOOTHING_ALPHA,
+        hold_seconds=DEFAULT_HOLD_SECONDS,
+    ):
         self.clients = set()
         self.tracked_targets = {}
+        self.smoothing_alpha = smoothing_alpha
+        self.hold_seconds = hold_seconds
         self.latest_message = json.dumps(
             {"timestamp_ms": int(time.time() * 1000), "targets": []}
         )
@@ -124,12 +132,17 @@ class SerialRadarBridge:
 
     async def publish_targets(self, detected_targets):
         """Smooth detections and briefly retain targets across missed frames."""
+        if self.smoothing_alpha >= 1.0 and self.hold_seconds <= 0.0:
+            self.tracked_targets.clear()
+            visible_targets = sorted(
+                detected_targets, key=lambda target: target["id"]
+            )
+            await self.broadcast(visible_targets)
+            return
+
+        # Legacy host-side tracking fallback when --smoothing-alpha / --hold-seconds are set.
         now = time.monotonic()
 
-        # LD2450 target IDs are sensor slots rather than persistent person IDs.
-        # When one person briefly disappears, the sensor may assign a different
-        # slot after they return. Reuse the previous state in the unambiguous
-        # single-target case so the hold period does not create a duplicate dot.
         detected_target_ids = {target["id"] for target in detected_targets}
         new_target_ids = detected_target_ids - self.tracked_targets.keys()
         missing_target_ids = self.tracked_targets.keys() - detected_target_ids
@@ -155,8 +168,8 @@ class SerialRadarBridge:
 
                 for field in SMOOTHED_FIELDS:
                     smoothed_target[field] = round(
-                        SMOOTHING_ALPHA * detected_target[field]
-                        + (1 - SMOOTHING_ALPHA) * previous_target[field]
+                        self.smoothing_alpha * detected_target[field]
+                        + (1 - self.smoothing_alpha) * previous_target[field]
                     )
 
             self.tracked_targets[target_id] = {
@@ -167,7 +180,7 @@ class SerialRadarBridge:
         expired_target_ids = [
             target_id
             for target_id, state in self.tracked_targets.items()
-            if now - state["last_seen"] > TARGET_HOLD_SECONDS
+            if now - state["last_seen"] > self.hold_seconds
         ]
 
         for target_id in expired_target_ids:
@@ -207,6 +220,13 @@ class SerialRadarBridge:
                 await self.publish_targets([])
                 continue
 
+            if line.startswith("Sensor offline"):
+                current_targets = []
+                self.tracked_targets.clear()
+                print(f"警告：{line}")
+                await self.broadcast([])
+                continue
+
             target = parse_target_line(line)
             if target is not None:
                 current_targets.append(target)
@@ -232,12 +252,27 @@ def parse_arguments():
         default=8765,
         help="网页 WebSocket 端口，默认 8765。",
     )
+    parser.add_argument(
+        "--smoothing-alpha",
+        type=float,
+        default=DEFAULT_SMOOTHING_ALPHA,
+        help="上位机平滑系数（默认 1.0，由 ESP32 固件端完成平滑）。",
+    )
+    parser.add_argument(
+        "--hold-seconds",
+        type=float,
+        default=DEFAULT_HOLD_SECONDS,
+        help="上位机目标保持秒数（默认 0.0，由 ESP32 固件端完成短时保持）。",
+    )
     return parser.parse_args()
 
 
 async def run(args):
     port = args.port or detect_serial_port()
-    bridge = SerialRadarBridge()
+    bridge = SerialRadarBridge(
+        smoothing_alpha=args.smoothing_alpha,
+        hold_seconds=args.hold_seconds,
+    )
 
     try:
         serial_port = serial.Serial(
